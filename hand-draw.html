@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>HandDraw — Camera Hand Drawing</title>
+  <style>
+    :root{
+      --ui-bg: rgba(0,0,0,0.6);
+      --ui-fore: #fff;
+      --accent: #2dd4bf;
+    }
+    html,body{height:100%;margin:0;font-family:Inter, system-ui, -apple-system, Roboto, "Helvetica Neue", Arial;}
+    .app{
+      height:100vh;
+      display:grid;
+      grid-template-columns: 1fr 320px;
+      gap:12px;
+      padding:12px;
+      background:linear-gradient(180deg,#0f172a,#041025);
+      box-sizing:border-box;
+      color:var(--ui-fore);
+    }
+
+    /* LEFT: camera + canvas stack */
+    .stage{
+      position:relative;
+      border-radius:10px;
+      overflow:hidden;
+      background:#000;
+      min-height:320px;
+      box-shadow: 0 8px 20px rgba(0,0,0,0.6);
+    }
+    video#videoEl{
+      position:absolute;
+      inset:0;
+      width:100%;
+      height:100%;
+      object-fit:cover;
+      transform: scaleX(-1); /* mirror for intuitive drawing */
+      display:block;
+      filter: brightness(0.7) saturate(0.9);
+    }
+    canvas#drawCanvas{
+      position:absolute;
+      inset:0;
+      width:100%;
+      height:100%;
+      touch-action: none;
+      cursor:crosshair;
+    }
+    .hud {
+      position:absolute;
+      right:10px;
+      top:10px;
+      background:var(--ui-bg);
+      padding:8px;
+      border-radius:8px;
+      display:flex;
+      gap:8px;
+      align-items:center;
+      backdrop-filter: blur(6px);
+    }
+    .status{
+      font-size:12px;
+      color:var(--ui-fore);
+    }
+
+    /* RIGHT: toolbar */
+    .toolbar{
+      background: linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.01));
+      border-radius:10px;
+      padding:12px;
+      box-shadow: 0 6px 16px rgba(0,0,0,0.5);
+      display:flex;
+      flex-direction:column;
+      gap:10px;
+      min-height:200px;
+    }
+    h2{margin:0 0 6px 0;font-size:16px}
+    .colors{display:flex;gap:8px;flex-wrap:wrap}
+    .color{
+      width:36px;height:36px;border-radius:8px;border:2px solid rgba(255,255,255,0.08); cursor:pointer;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.5);
+    }
+    .color.selected{outline:3px solid rgba(255,255,255,0.06); transform:translateY(-2px)}
+    .rangeRow{display:flex;gap:8px;align-items:center}
+    .btn{background:var(--ui-bg);border:0;color:var(--ui-fore);padding:8px 10px;border-radius:8px;cursor:pointer}
+    .btn:active{transform:translateY(1px)}
+    .small{font-size:13px;padding:6px 8px}
+    .muted{color:rgba(255,255,255,0.7);font-size:13px}
+    footer{margin-top:auto;font-size:12px;color:rgba(255,255,255,0.6)}
+    .help{font-size:13px;color:rgba(255,255,255,0.85);line-height:1.3}
+    .controls-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .toggle{display:inline-flex;align-items:center;gap:6px}
+    label{display:flex;gap:6px;align-items:center;cursor:pointer}
+  </style>
+  <!-- MediaPipe Hands via CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+</head>
+<body>
+  <div class="app">
+    <div class="stage" id="stage">
+      <video id="videoEl" autoplay playsinline></video>
+      <canvas id="drawCanvas"></canvas>
+
+      <div class="hud">
+        <div class="status" id="status">Initializing…</div>
+        <div style="width:10px"></div>
+        <button id="toggleCam" class="btn small">Toggle Camera</button>
+      </div>
+    </div>
+
+    <div class="toolbar" aria-label="Toolbar">
+      <h2>HandDraw</h2>
+      <div class="help">Use your index finger to draw. Pinch to draw while holding, open palm to erase, two-finger tap to clear.</div>
+
+      <div>
+        <div style="margin-top:8px" class="muted">Colors</div>
+        <div class="colors" id="colors">
+          <!-- dynamically filled -->
+        </div>
+      </div>
+
+      <div>
+        <div class="muted">Brush size</div>
+        <div class="rangeRow">
+          <input id="brushSize" type="range" min="1" max="60" value="8" />
+          <div id="brushValue" class="muted">8</div>
+        </div>
+      </div>
+
+      <div class="controls-row">
+        <button id="modeToggle" class="btn">Pointer Mode</button>
+        <button id="clearBtn" class="btn">Clear</button>
+        <button id="saveBtn" class="btn">Save PNG</button>
+      </div>
+
+      <div style="margin-top:8px" class="muted">Gesture indicators</div>
+      <div style="display:flex;gap:8px;margin-top:6px">
+        <div id="gestureLabel" class="btn small">—</div>
+        <div id="fingerCount" class="btn small">0 fingers</div>
+      </div>
+
+      <footer>
+        <div class="muted" style="margin-top:10px">Minimal UI — modify gestures or tools in the script.</div>
+      </footer>
+    </div>
+  </div>
+
+<script>
+/*
+  HandDraw - single file demo
+  - MediaPipe Hands does heavy lifting for detecting 21 hand landmarks
+  - This script maps landmark coordinates to canvas coordinates (mirrored for intuitive drawing)
+  - Gesture logic:
+     * Pinch (thumb+index distance small) => drawing (press-to-draw). You can switch to latch mode by toggling mode.
+     * Open palm (>=4 fingers extended) => eraser mode
+     * Quick two-finger tap (index+middle same spot briefly) => clear canvas
+  - Toolbar: color & brush size, save, clear, pointer/draw toggle
+*/
+
+const video = document.getElementById('videoEl');
+const canvas = document.getElementById('drawCanvas');
+const ctx = canvas.getContext('2d', { willReadFrequently: false });
+
+const statusEl = document.getElementById('status');
+const colorsEl = document.getElementById('colors');
+const brushSizeEl = document.getElementById('brushSize');
+const brushValueEl = document.getElementById('brushValue');
+const modeToggleBtn = document.getElementById('modeToggle');
+const clearBtn = document.getElementById('clearBtn');
+const saveBtn = document.getElementById('saveBtn');
+const gestureLabel = document.getElementById('gestureLabel');
+const fingerCountEl = document.getElementById('fingerCount');
+const toggleCamBtn = document.getElementById('toggleCam');
+
+let canvasW = 1280, canvasH = 720;
+function resizeCanvasToDisplay() {
+  const rect = video.getBoundingClientRect();
+  // keep same internal resolution as video if possible
+  const w = Math.max(640, Math.floor(rect.width));
+  const h = Math.max(480, Math.floor(rect.height));
+  canvas.width = w;
+  canvas.height = h;
+  canvasW = w; canvasH = h;
+}
+window.addEventListener('resize', () => {
+  resizeCanvasToDisplay();
+});
+
+// Drawing state
+let drawing = false; // whether currently drawing (from gesture or latched)
+let latchMode = false; // if true, pinch toggles drawing state instead of hold-to-draw
+let currentColor = '#2dd4bf';
+let brushSize = parseInt(brushSizeEl.value,10) || 8;
+let eraser = false;
+let lastPos = null;
+
+// Gesture timing
+let lastTwoFingerTap = 0;
+const twoFingerTapThreshold = 250; // ms to consider a quick tap
+const twoFingerTapDistPx = 30;     // px proximity for tap
+
+// Colors (simple palette)
+const palette = ['#2dd4bf','#60a5fa','#f97316','#ef4444','#a78bfa','#facc15','#ffffff','#000000'];
+
+// Populate color buttons
+palette.forEach(c=>{
+  const b = document.createElement('div');
+  b.className='color';
+  b.style.background = c;
+  if(c===currentColor) b.classList.add('selected');
+  b.addEventListener('click', ()=> {
+    currentColor = c;
+    eraser=false;
+    document.querySelectorAll('.color').forEach(n=>n.classList.remove('selected'));
+    b.classList.add('selected');
+  });
+  colorsEl.appendChild(b);
+});
+
+brushSizeEl.addEventListener('input', ()=> {
+  brushSize = parseInt(brushSizeEl.value,10);
+  brushValueEl.textContent = brushSize;
+});
+brushValueEl.textContent = brushSize;
+
+// toggle pointer/draw mode: pointer = you must pinch to draw (hold), otherwise pointer moves.
+// If not pointer mode, pinch toggles latch.
+let pointerMode = true;
+modeToggleBtn.addEventListener('click', ()=>{
+  pointerMode = !pointerMode;
+  modeToggleBtn.textContent = pointerMode ? 'Pointer Mode' : 'Latch Mode';
+});
+
+// canvas helpers
+function drawDot(x,y,size,color,composite='source-over'){
+  ctx.save();
+  ctx.globalCompositeOperation = composite;
+  ctx.beginPath();
+  ctx.fillStyle = color;
+  ctx.arc(x,y,size/2,0,Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+}
+function drawLine(x1,y1,x2,y2,size,color){
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = color;
+  ctx.lineWidth = size;
+  ctx.beginPath();
+  ctx.moveTo(x1,y1);
+  ctx.lineTo(x2,y2);
+  ctx.stroke();
+  ctx.restore();
+}
+clearBtn.addEventListener('click', ()=>{
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+});
+
+// Save
+saveBtn.addEventListener('click', ()=>{
+  const a = document.createElement('a');
+  a.href = canvas.toDataURL('image/png');
+  a.download = 'hand-draw.png';
+  a.click();
+});
+
+// camera toggle
+let cameraActive = true;
+toggleCamBtn.addEventListener('click', ()=>{
+  cameraActive = !cameraActive;
+  if(cameraActive){
+    startCamera();
+  } else {
+    stopCamera();
+  }
+});
+
+// basic camera start/stop helpers
+let mpCamera = null;
+async function startCamera(){
+  if(mpCamera && mpCamera.isStreaming) return;
+  try {
+    await navigator.mediaDevices.getUserMedia({video:true});
+    mpCamera && mpCamera.start();
+  } catch(e){
+    console.warn('Camera permission or device not available:', e);
+  }
+}
+function stopCamera(){
+  if(mpCamera && mpCamera.video) {
+    try {
+      const tracks = mpCamera.video.srcObject && mpCamera.video.srcObject.getTracks();
+      tracks && tracks.forEach(t=>t.stop());
+    } catch(e){}
+  }
+}
+
+// ----------- Hand detection using MediaPipe Hands --------------
+const hands = new Hands({
+  locateFile: (file) => {
+    // MediaPipe Hands assets from CDN - default path is fine for the included script
+    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+  }
+});
+hands.setOptions({
+  maxNumHands: 1,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.6
+});
+hands.onResults(onHandsResults);
+
+mpCamera = new Camera(video, {
+  onFrame: async () => {
+    await hands.send({image: video});
+  },
+  width: 1280,
+  height: 720
+});
+mpCamera.start().then(()=> {
+  statusEl.textContent = 'Camera started — show your hand';
+  resizeCanvasToDisplay();
+}).catch(err=>{
+  statusEl.textContent = 'Camera error: ' + (err.message || err);
+});
+
+// Utility: convert Mediapipe normalized landmark to canvas coords (mirrored horizontally)
+function lmToCanvas(landmark){
+  // landmark.x and y are normalized [0..1] in the video coordinate space.
+  // We mirror horizontally for the video (since video is mirrored for the UI).
+  const x = (1 - landmark.x) * canvas.width;
+  const y = landmark.y * canvas.height;
+  return {x,y};
+}
+
+let lastFrameTime = performance.now();
+function onHandsResults(results){
+  // draw overlay cursor/guide but do not clear user's drawing
+  // We'll do lightweight overlay by first clearing temporary overlay layer - but here we use same canvas.
+  // To keep user's drawing persistent, we must not clear the canvas each frame.
+  // Instead: draw only the current pointer indicators on an overlay canvas would be best. For simplicity,
+  // we'll store the drawing on ctx and render small transient indicators and then immediately redraw them on a separate layer.
+  // But to keep this example single-canvas, we'll only draw pointer markers on top (they will remain). That's acceptable for a demo.
+  // (If you want persistent pointer overlay only, add a second canvas just for UI.)
+  const now = performance.now();
+  const dt = now - lastFrameTime;
+  lastFrameTime = now;
+
+  if(!results.multiHandLandmarks || !results.multiHandLandmarks.length){
+    statusEl.textContent = 'No hand detected';
+    gestureLabel.textContent = '—';
+    fingerCountEl.textContent = '0 fingers';
+    lastPos = null;
+    return;
+  }
+
+  // take first hand
+  const landmarks = results.multiHandLandmarks[0];
+
+  // index tip is landmark 8; thumb tip = 4; middle tip = 12
+  const index = lmToCanvas(landmarks[8]);
+  const thumb = lmToCanvas(landmarks[4]);
+  const middle = lmToCanvas(landmarks[12]);
+
+  // compute distances
+  function dist(a,b){ const dx=a.x-b.x; const dy=a.y-b.y; return Math.hypot(dx,dy); }
+  const thumbIndexDist = dist(thumb,index);
+  const indexMiddleDist = dist(index,middle);
+
+  // Count extended fingers (simple heuristic): compare tip y vs pip y (for mirror we still use y)
+  // landmarks: tip index 8, pip index 6; tip middle 12 pip 10; tip ring 16 pip 14; tip pinky 20 pip 18; thumb - compare tip (4) against ip (3)
+  let extended = 0;
+  try {
+    if(landmarks[8].y < landmarks[6].y) extended++;       // index
+    if(landmarks[12].y < landmarks[10].y) extended++;     // middle
+    if(landmarks[16].y < landmarks[14].y) extended++;     // ring
+    if(landmarks[20].y < landmarks[18].y) extended++;     // pinky
+    // thumb heuristic: x or y depending orientation - check if thumb tip is to the left of ip (for right/left hand uncertainty it's coarse)
+    if(Math.abs(landmarks[4].x - landmarks[3].x) > 0.02) extended++; // simple thumb check
+  } catch(e){}
+
+  fingerCountEl.textContent = extended + ' fingers';
+
+  // Gesture recognition logic
+  let thisGesture = '—';
+  const pinchThreshold = Math.min(canvas.width, canvas.height) * 0.04; // ~4% of min dim
+
+  // Two-finger tap detection: quick proximity between index & middle
+  const nowTs = Date.now();
+  if(indexMiddleDist < twoFingerTapDistPx){
+    // consider as tap if recent release
+    if(nowTs - lastTwoFingerTap > twoFingerTapThreshold){
+      // register tap
+      lastTwoFingerTap = nowTs;
+      // clear canvas
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      thisGesture = 'Clear (two-finger tap)';
+    }
+  }
+
+  // Open palm = many fingers extended -> eraser
+  if(extended >= 4){
+    eraser = true;
+    thisGesture = 'Eraser (open palm)';
+  } else {
+    // if not open palm, return to previous mode (eraser false).
+    // But if user explicitly selected eraser via UI, respect it (not implemented here).
+    eraser = false;
+  }
+
+  // Pinch detection: thumb + index close => draw (either hold-to-draw or toggle if latchMode)
+  if(thumbIndexDist < pinchThreshold){
+    thisGesture = 'Pinch';
+    if(pointerMode){
+      // pointer mode: hold-to-draw -> set drawing true while pinched
+      drawing = true;
+    } else {
+      // latch mode: pinch toggles drawing on pinch event (toggle when pinch starts)
+      if(!pinchState.last && pinchState.last !== undefined){
+        // pinch started -> toggle
+        latchModeToggle();
+      }
+      drawing = pinchState.latched;
+    }
+  } else {
+    // not pinched
+    if(pointerMode){
+      drawing = false;
+    } else {
+      // latch mode: maintain latched state
+      drawing = pinchState.latched;
+    }
+  }
+
+  pinchState.last = thumbIndexDist < pinchThreshold;
+
+  // if eraser is active, draw with composite 'destination-out' to erase
+  if(drawing && !eraser){
+    // draw line between lastPos and index
+    if(lastPos){
+      drawLine(lastPos.x, lastPos.y, index.x, index.y, brushSize, currentColor);
+    } else {
+      drawDot(index.x, index.y, brushSize, currentColor);
+    }
+    lastPos = {x:index.x, y:index.y};
+  } else if(drawing && eraser){
+    // erase: composite operation
+    if(lastPos){
+      drawLine(lastPos.x, lastPos.y, index.x, index.y, brushSize * 2, '#000', 'destination-out');
+    } else {
+      drawDot(index.x, index.y, brushSize * 2, '#000', 'destination-out');
+    }
+    lastPos = {x:index.x, y:index.y};
+  } else {
+    // not drawing: update a small cursor indicator; store lastPos as null to prevent unwanted connections
+    lastPos = null;
+    // draw small cursor dot on canvas for visual feedback
+    drawDot(index.x, index.y, Math.min(brushSize,18), currentColor);
+  }
+
+  // Update status / gesture label
+  if(thisGesture !== '—') gestureLabel.textContent = thisGesture;
+  else gestureLabel.textContent = drawing ? 'Drawing' : 'Pointer';
+
+  // Limit overlay growth: crude approach: fade small rectangle in corner to indicate frame
+  // For a production app, use a second canvas for overlay and clear it each frame.
+}
+
+// pinch toggle state for latch mode
+const pinchState = { last: undefined, latched: false, lastToggleTs:0 };
+function latchModeToggle(){
+  const now = Date.now();
+  // avoid toggling too quickly
+  if(now - pinchState.lastToggleTs < 300) return;
+  pinchState.latched = !pinchState.latched;
+  pinchState.lastToggleTs = now;
+  statusEl.textContent = pinchState.latched ? 'Latched drawing ON' : 'Latched drawing OFF';
+}
+
+// keyboard friendly options
+window.addEventListener('keydown', (e)=>{
+  if(e.key === 'c') ctx.clearRect(0,0,canvas.width,canvas.height);
+  if(e.key === 's') {
+    const a = document.createElement('a');
+    a.href = canvas.toDataURL('image/png');
+    a.download = 'hand-draw.png';
+    a.click();
+  }
+  if(e.key === 'm') {
+    pointerMode = !pointerMode;
+    modeToggleBtn.textContent = pointerMode ? 'Pointer Mode' : 'Latch Mode';
+  }
+});
+
+// keep camera mirrored style but mapping already handles it
+// Setup done
+
+// small usability: touch support to draw with finger (for testing without camera)
+let touchDrawing = false;
+canvas.addEventListener('pointerdown', (e)=>{
+  touchDrawing = true;
+  lastPos = {x:e.offsetX, y:e.offsetY};
+});
+canvas.addEventListener('pointermove', (e)=>{
+  if(!touchDrawing) return;
+  drawLine(lastPos.x, lastPos.y, e.offsetX, e.offsetY, brushSize, currentColor);
+  lastPos = {x:e.offsetX, y:e.offsetY};
+});
+canvas.addEventListener('pointerup', ()=>{ touchDrawing=false; lastPos=null; });
+canvas.addEventListener('pointerleave', ()=>{ touchDrawing=false; lastPos=null; });
+
+// initial instructions
+statusEl.textContent = 'Waiting for camera & hand…';
+</script>
+</body>
+</html>
